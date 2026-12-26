@@ -1,100 +1,125 @@
-/*
- * ENGINE · the signal: what makes your racer move.
- * Implements the member's design: 20‑period EMA trend, 5‑period RSI filter, and uses the current regime.
- * Added a simple volume filter: we only signal when the latest candle's volume is higher than the average of the previous 5 candles.
- * This addresses the backtest finding that many false entries occurred on low‑volume candles.
- */
 import type { Snapshot } from "./racer.js";
 import type { Regime } from "./regime.js";
 
-export type Signal = { bias: "long" | "short" | "flat"; strength: number; reason: string };
+export type Signal = {
+  bias: "long" | "short" | "flat";
+  strength: number;
+  reason: string;
+};
 
-/** simple exponential moving average */
 function ema(values: number[], period: number): number {
+  if (values.length < period) return 0;
+
   const k = 2 / (period + 1);
-  let emaPrev = values[0];
+  let result = values[0];
+
   for (let i = 1; i < values.length; i++) {
-    emaPrev = values[i] * k + emaPrev * (1 - k);
+    result = values[i] * k + result * (1 - k);
   }
-  return emaPrev;
+
+  return result;
 }
 
-/** relative strength index, period = 5 */
-function rsi(values: number[], period = 5): number {
-  if (values.length < period + 1) return 50; // neutral if not enough data
-  let gains = 0,
-    losses = 0;
+function calculateRsi(values: number[], period = 14): number {
+  if (values.length <= period) return 50;
+
+  let gains = 0;
+  let losses = 0;
+
   for (let i = values.length - period; i < values.length; i++) {
     const change = values[i] - values[i - 1];
-    if (change > 0) gains += change; else losses -= change; // losses as positive number
+
+    if (change > 0) gains += change;
+    else losses -= change;
   }
-  const avgGain = gains / period;
-  const avgLoss = losses / period;
-  if (avgLoss === 0) return 100;
-  const rs = avgGain / avgLoss;
+
+  if (losses === 0) return 100;
+
+  const rs = gains / losses;
   return 100 - 100 / (1 + rs);
 }
 
-/** average of an array of numbers */
-function avg(arr: number[]): number {
-  return arr.reduce((a, b) => a + b, 0) / arr.length;
-}
+export function signal(
+  snap: Snapshot,
+  regime: Regime
+): Signal {
+  const candles = snap.candles;
 
-export function signal(snap: Snapshot, regime: Regime): Signal {
-  const closes = snap.candles.map(c => c.c);
-  const volumes = snap.candles.map(c => c.v);
-
-  if (closes.length < 20) {
-    return { bias: "flat", strength: 0, reason: "Not enough candles for EMA20." };
-  }
-
-  // volume filter: latest volume must be above average of previous 5 volumes
-  const recentVolumes = volumes.slice(-6, -1); // 5 candles before the latest
-  const avgRecentVol = avg(recentVolumes);
-  const latestVol = volumes[volumes.length - 1];
-  const volumeOk = latestVol > avgRecentVol;
-
-  const ema20 = ema(closes, 20);
-  const lastPrice = closes[closes.length - 1];
-  const rsi5 = rsi(closes, 5);
-
-  // check regime first – if market is in a neutral regime we stay flat
-  if (regime === "neutral") {
-    return { bias: "flat", strength: 0, reason: "Regime is neutral, no trade taken." };
-  }
-
-  // price crossing EMA: we need previous candle to detect a cross
-  const prevPrice = closes[closes.length - 2];
-  const prevEma = ema(closes.slice(0, -1), 20);
-
-  // tighter RSI band and a price move relative to EMA
-  const rsiOk = rsi5 >= 40 && rsi5 <= 60;
-  const priceDiff = (lastPrice - ema20) / ema20; // relative difference
-  const priceDiffPrev = (prevPrice - prevEma) / prevEma;
-
-  if (!volumeOk) {
-    return { bias: "flat", strength: 0, reason: "Low volume candle, skipping signal." };
-  }
-
-  if (prevPrice <= prevEma && lastPrice > ema20 && rsiOk && priceDiff >= 0.005 && priceDiffPrev <= 0) {
+  if (candles.length < 30) {
     return {
-      bias: "long",
-      strength: 1,
-      reason: `Price crossed above EMA20 (EMA=${ema20.toFixed(2)}), RSI5=${rsi5.toFixed(1)} within 40‑60, price moved +0.5% (${(priceDiff * 100).toFixed(1)}%), volume high, regime=${regime}.`
+      bias: "flat",
+      strength: 0,
+      reason: "Not enough candles."
     };
   }
 
-  if (prevPrice >= prevEma && lastPrice < ema20 && rsiOk && priceDiff <= -0.005 && priceDiffPrev >= 0) {
+  const closes = candles.map(c => c.c);
+  const price = closes[closes.length - 1];
+
+  const ema8 = ema(closes.slice(-40), 8);
+  const ema21 = ema(closes.slice(-40), 21);
+
+  const rsi = calculateRsi(closes, 14);
+
+  const previousPrice = closes[closes.length - 4];
+  const momentum = price - previousPrice;
+
+  if (
+    !Number.isFinite(price) ||
+    price <= 0 ||
+    !Number.isFinite(ema8) ||
+    !Number.isFinite(ema21)
+  ) {
+    return {
+      bias: "flat",
+      strength: 0,
+      reason: "Invalid market data."
+    };
+  }
+
+  // LONG: short-term trend is above long-term trend.
+  if (
+    ema8 > ema21 &&
+    price > ema8 &&
+    rsi >= 52 &&
+    rsi <= 72 &&
+    momentum > 0
+  ) {
+    const strength = Math.min(
+      0.85,
+      0.55 + Math.abs(ema8 - ema21) / price * 20
+    );
+
+    return {
+      bias: "long",
+      strength,
+      reason: "EMA8 above EMA21, RSI " + rsi.toFixed(1) + ", upward momentum. Regime: " + regime + "."
+    };
+  }
+
+  // SHORT: short-term trend is below long-term trend.
+  if (
+    ema8 < ema21 &&
+    price < ema8 &&
+    rsi >= 28 &&
+    rsi <= 48 &&
+    momentum < 0
+  ) {
+    const strength = Math.min(
+      0.85,
+      0.55 + Math.abs(ema21 - ema8) / price * 20
+    );
+
     return {
       bias: "short",
-      strength: 1,
-      reason: `Price crossed below EMA20 (EMA=${ema20.toFixed(2)}), RSI5=${rsi5.toFixed(1)} within 40‑60, price moved -0.5% (${(priceDiff * 100).toFixed(1)}%), volume high, regime=${regime}.`
+      strength,
+      reason: "EMA8 below EMA21, RSI " + rsi.toFixed(1) + ", downward momentum. Regime: " + regime + "."
     };
   }
 
   return {
     bias: "flat",
     strength: 0,
-    reason: `No EMA cross, RSI out of range (RSI5=${rsi5.toFixed(1)}), or low volume, regime=${regime}.`
+    reason: "No confirmed trend. RSI " + rsi.toFixed(1) + ", regime " + regime + "."
   };
 }
