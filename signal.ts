@@ -1,146 +1,40 @@
 import type { Snapshot } from "./racer.js";
-import type { Regime } from "./regime.js";
+import { features, type Regime } from "./regime.js";
 
-export type Signal = {
-  bias: "long" | "short" | "flat";
-  strength: number;
-  reason: string;
-};
-
-function ema(values: number[], period: number): number {
-  if (values.length < period) return 0;
-
-  const k = 2 / (period + 1);
-  let result = values[0];
-
-  for (let i = 1; i < values.length; i++) {
-    result = values[i] * k + result * (1 - k);
+export type Signal={bias:"long"|"short"|"flat";strength:number;reason:string};
+const avg=(v:number[])=>v.reduce((a,b)=>a+b,0)/v.length;
+export function signal(s:Snapshot,regime:Regime):Signal {
+  const hold=(reason:string):Signal=>({bias:"flat",strength:0,reason});
+  const f=features(s);
+  if(!f || regime==="unknown") return hold("Insufficient 4h history");
+  const c=s.candles, bar=c.at(-1)!, prev=c.at(-2)!;
+  const prior=c.slice(-13,-1), high=Math.max(...prior.map(x=>x.h)), low=Math.min(...prior.map(x=>x.l));
+  const mid=avg(c.slice(-24).map(x=>x.c));
+  const anchor=avg(c.slice(-40).map(x=>x.c));
+  const fast=avg(c.slice(-6).map(x=>x.c));
+  const slow=avg(c.slice(-18).map(x=>x.c));
+  const location=bar.h>bar.l?(bar.c-bar.l)/(bar.h-bar.l):0.5;
+  const stretch=(bar.c-mid)/f.atr;
+  const funding=Number(s.funding ?? 0);
+  const longOK=funding<=0.0007, shortOK=funding>=-0.0007;
+  const result=(bias:"long"|"short",strength:number,reason:string):Signal=>({bias,strength:Math.min(1,strength),reason});
+  // Price-channel breakouts take precedence; no fixed oscillator gate.
+  if(bar.c>high && mid>=anchor-0.25*f.atr && location>=0.55 && longOK)
+    return result("long",0.72+f.efficiency*0.28,"4h upper channel breakout");
+  if(bar.c<low && mid<=anchor+0.25*f.atr && location<=0.45 && shortOK)
+    return result("short",0.72+f.efficiency*0.28,"4h lower channel breakout");
+  if(regime!=="volatile"){
+    if(fast>slow && bar.c>fast && bar.c>c.at(-4)!.c && stretch<2.8 && longOK)
+      return result("long",0.48+f.efficiency*0.50,"4h efficient upward trend resumes");
+    if(fast<slow && bar.c<fast && bar.c<c.at(-4)!.c && stretch>-2.8 && shortOK)
+      return result("short",0.48+f.efficiency*0.50,"4h efficient downward trend resumes");
   }
-
-  return result;
-}
-
-function calculateRsi(values: number[], period = 14): number {
-  if (values.length <= period) return 50;
-
-  let gains = 0;
-  let losses = 0;
-
-  for (let i = values.length - period; i < values.length; i++) {
-    const change = values[i] - values[i - 1];
-
-    if (change > 0) gains += change;
-    else losses -= change;
+  if(regime==="ranging" && Math.abs(mid-anchor) < 1.0*f.atr){
+    // Recover from an ATR-normalized excursion around the average.
+    if((prev.c-mid)/f.atr<-0.85 && bar.c>prev.c && stretch<0.15 && location>=0.55 && longOK)
+      return result("long",0.40+Math.min(0.28,Math.abs(stretch)*0.12),"4h lower excursion recovers");
+    if((prev.c-mid)/f.atr>0.85 && bar.c<prev.c && stretch>-0.15 && location<=0.45 && shortOK)
+      return result("short",0.40+Math.min(0.28,Math.abs(stretch)*0.12),"4h upper excursion recovers");
   }
-
-  if (losses === 0) return gains > 0 ? 100 : 50;
-
-  const rs = gains / losses;
-  return 100 - 100 / (1 + rs);
-}
-
-export function signal(
-  snap: Snapshot,
-  regime: Regime
-): Signal {
-  const candles = snap.candles;
-
-  if (candles.length < 30) {
-    return {
-      bias: "flat",
-      strength: 0,
-      reason: "Not enough candles."
-    };
-  }
-
-  const closes = candles.map(c => c.c);
-  const price = closes[closes.length - 1];
-
-  if (!Number.isFinite(price) || price <= 0) {
-    return {
-      bias: "flat",
-      strength: 0,
-      reason: "Invalid market price."
-    };
-  }
-
-  const recent = closes.slice(-40);
-  const ema8 = ema(recent, 8);
-  const ema21 = ema(recent, 21);
-  const rsi = calculateRsi(closes, 14);
-
-  const previousPrice = closes[closes.length - 4];
-  const momentum = (price - previousPrice) / previousPrice;
-  const trendGap = Math.abs(ema8 - ema21) / price;
-
-  if (
-    !Number.isFinite(ema8) ||
-    !Number.isFinite(ema21) ||
-    !Number.isFinite(rsi) ||
-    !Number.isFinite(momentum)
-  ) {
-    return {
-      bias: "flat",
-      strength: 0,
-      reason: "Invalid indicator data."
-    };
-  }
-
-  const volatile = regime === "volatile";
-  const ranging = regime === "ranging";
-
-  const longRsiMax = volatile ? 72 : 76;
-  const shortRsiMin = volatile ? 28 : 24;
-
-  const longTrend =
-    ema8 > ema21 &&
-    price > ema8 &&
-    momentum > 0 &&
-    rsi >= (volatile ? 54 : ranging ? 50 : 48) &&
-    rsi <= longRsiMax;
-
-  const shortTrend =
-    ema8 < ema21 &&
-    price < ema8 &&
-    momentum < 0 &&
-    rsi <= (volatile ? 46 : ranging ? 50 : 52) &&
-    rsi >= shortRsiMin;
-
-  const strongEnough = !volatile || trendGap >= 0.0012;
-
-  const strength = Math.min(
-    0.90,
-    Math.max(
-      0.40,
-      0.45 + trendGap * 35 + Math.abs(momentum) * 8
-    )
-  );
-
-  if (longTrend && strongEnough) {
-    return {
-      bias: "long",
-      strength,
-      reason:
-        `LONG: EMA8 above EMA21, RSI ${rsi.toFixed(1)}, ` +
-        `momentum ${(momentum * 100).toFixed(2)}%, regime ${regime}.`
-    };
-  }
-
-  if (shortTrend && strongEnough) {
-    return {
-      bias: "short",
-      strength,
-      reason:
-        `SHORT: EMA8 below EMA21, RSI ${rsi.toFixed(1)}, ` +
-        `momentum ${(momentum * 100).toFixed(2)}%, regime ${regime}.`
-    };
-  }
-
-  return {
-    bias: "flat",
-    strength: 0,
-    reason:
-      `No confirmed direction. RSI ${rsi.toFixed(1)}, ` +
-      `regime ${regime}.`
-  };
+  return hold("No fresh confirmed setup");
 }
