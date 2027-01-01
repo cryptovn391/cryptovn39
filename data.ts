@@ -18,7 +18,7 @@ export async function candles(asset: string, interval = "4h", days = 120): Promi
   });
   if (!r.ok) throw new Error(`market data answered ${r.status}`);
   const rows = (await r.json()) as { t: number; o: string; h: string; l: string; c: string; v: string }[];
-  return rows.map(x => ({ t: x.t, o: +x.o, h: +x.h, l: +x.l, c: +x.c, v: +x.v }));
+  return rows.filter(x => interval !== "4h" || x.t + 14400000 <= endTime).map(x => ({ t: x.t, o: +x.o, h: +x.h, l: +x.l, c: +x.c, v: +x.v }));
 }
 
 /** fetch funding rate and open interest for a single asset */
@@ -38,7 +38,7 @@ async function fetchFundingAndOi(asset: string): Promise<{ funding?: number; ope
   const idx = universe.findIndex(u => u.name === asset);
   if (idx === -1) return {};
   const { funding, openInterest } = ctxs[idx];
-  return { funding, openInterest };
+  return { funding: Number(funding), openInterest: Number(openInterest) };
 }
 
 /** build a snapshot that includes recent candles, funding and open interest */
@@ -54,7 +54,7 @@ export async function snapshot(asset: string, interval = "4h"): Promise<Snapshot
     openInterest = meta.openInterest;
   } catch (e) {
     // propagate a clear error – the caller can decide to stop the backtest if needed
-    throw new Error(`failed to fetch funding/openInterest for ${asset}: ${(e as Error).message}`);
+    console.warn(`Funding metadata unavailable for ${asset}`);
   }
   return { asset, interval, candles: recentCandles, funding, openInterest };
 }
